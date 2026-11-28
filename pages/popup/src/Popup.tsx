@@ -1,7 +1,7 @@
 import {
   buildReportMailto,
   findNewUnfollowers,
-  isSameViewer,
+  resolveViewer,
   TYPES,
   useMountEffect,
   withErrorBoundary,
@@ -102,7 +102,8 @@ function Popup() {
     switch (request.type) {
       case TYPES.SET_PEOPLE: {
         const newUsers = request.users ?? [];
-        const accountChanged = Boolean(request.viewer && viewer && !isSameViewer(viewer, request.viewer));
+        const next = request.viewer ? resolveViewer(viewer, request.viewer) : null;
+        const accountChanged = Boolean(next?.changed);
         if (accountChanged) cancelBulk();
         // A list from another account says nothing about who unfollowed this one.
         const previous = accountChanged ? null : unfollowers;
@@ -144,7 +145,7 @@ function Popup() {
         clearSelection();
         setCheckpoint(null);
         setScanIssue(null);
-        if (request.viewer) setViewer(request.viewer);
+        if (next) setViewer(next.viewer);
         stopLoading();
         break;
       }
@@ -241,8 +242,9 @@ function Popup() {
       }
       case TYPES.SET_VIEWER_DATA: {
         if (request.viewer) {
+          const next = resolveViewer(viewer, request.viewer);
           // The old list would be unfollowed from the new account, so it must go.
-          if (viewer && unfollowers && !isSameViewer(viewer, request.viewer)) {
+          if (unfollowers && next.changed) {
             cancelBulk();
             clearUnfollowers();
             toast.warning(t('accountChanged'), {
@@ -251,7 +253,7 @@ function Popup() {
               duration: 5000,
             });
           }
-          setViewer(request.viewer);
+          setViewer(next.viewer);
         }
         break;
       }

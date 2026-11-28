@@ -1,4 +1,4 @@
-import type { InstagramViewer, User } from './shared-types';
+import type { InstagramViewer, User, ViewerProfile } from './shared-types';
 
 /**
  * Accounts in a fresh scan that were not in the list the viewer last saw.
@@ -26,4 +26,17 @@ export type ViewerIdentity = Pick<InstagramViewer, 'id' | 'username'>;
 export function isSameViewer(a: ViewerIdentity, b: ViewerIdentity): boolean {
   if (a.id && b.id) return a.id === b.id;
   return a.username === b.username;
+}
+
+/**
+ * The account the panel shows after the Instagram tab reported `incoming`.
+ * A report without profile data never blanks the profile of the same account.
+ */
+export function resolveViewer(
+  current: ViewerProfile | null,
+  incoming: ViewerProfile,
+): { viewer: ViewerProfile; changed: boolean } {
+  if (!current) return { viewer: incoming, changed: false };
+  if (!isSameViewer(current, incoming)) return { viewer: incoming, changed: true };
+  return { viewer: incoming.username ? incoming : current, changed: false };
 }

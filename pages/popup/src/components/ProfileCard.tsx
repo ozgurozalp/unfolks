@@ -11,7 +11,7 @@ export default function ProfileCard({ viewer, action }: ProfileCardProps) {
   return (
     <div className="flex w-full flex-col gap-3 border-b pb-4 roomy:flex-row roomy:items-center roomy:justify-between roomy:gap-4">
       <div className="flex min-w-0 items-center gap-3">
-        {viewer && (
+        {viewer?.username && (
           <>
             <Avatar className="size-10 shrink-0">
               <AvatarFallback className="text-lg">

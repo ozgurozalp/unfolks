@@ -1,7 +1,7 @@
 import { toViewerProfile, type ViewerProfile } from './shared-types';
 
 /**
- * The part of Instagram's shared data the extension uses. `viewer` (name,
+ * The logged-in account, as the extension uses it. `viewer` (name,
  * photo) is missing when the session was built from cookies alone.
  */
 export interface InstagramSession {
@@ -30,10 +30,10 @@ export interface CachedSession {
   viewer: ViewerProfile;
 }
 
-/** Null for a session without profile data, which is not worth saving. */
+/** Null for a session without profile data (or with only an account id), which is not worth saving. */
 export function createSessionCache(session: InstagramSession, now: number): CachedSession | null {
   const { viewerId, viewer } = session.config;
-  if (!viewer) return null;
+  if (!viewer?.username) return null;
   return { version: SESSION_CACHE_VERSION, viewerId, savedAt: now, viewer: toViewerProfile(viewer) };
 }
 
@@ -85,4 +85,75 @@ export function createCookieSession(cookie: string): InstagramSession | null {
   const csrfToken = readCookie(cookie, 'csrftoken');
   if (!viewerId || !csrfToken) return null;
   return { config: { viewerId, csrf_token: csrfToken } };
+}
+
+/** The JSON object that starts at `start`, or null when it is cut off or malformed. */
+function readJsonObjectAt(text: string, start: number): unknown {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i += 1) {
+    const char = text[i];
+    if (inString) {
+      if (char === '\\') i += 1;
+      else if (char === '"') inString = false;
+    } else if (char === '"') inString = true;
+    else if (char === '{') depth += 1;
+    else if (char === '}') {
+      depth -= 1;
+      if (depth > 0) continue;
+      try {
+        return JSON.parse(text.slice(start, i + 1));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+const PAGE_VIEWER_MARKER = '"PolarisViewer",[],';
+
+/** Whether this HTML carries Instagram's viewer entry at all, for any account. */
+export function hasPageViewer(html: string): boolean {
+  return html.includes(PAGE_VIEWER_MARKER);
+}
+
+/**
+ * The profile Instagram embeds in its own pages. Null unless it is `viewerId`'s:
+ * a page loaded before an account switch still carries the previous account.
+ */
+export function extractPageViewer(html: string, viewerId: string): ViewerProfile | null {
+  for (let at = html.indexOf(PAGE_VIEWER_MARKER); at >= 0; at = html.indexOf(PAGE_VIEWER_MARKER, at + 1)) {
+    const start = at + PAGE_VIEWER_MARKER.length;
+    if (html[start] !== '{') continue;
+    const entry = readJsonObjectAt(html, start) as { data?: Partial<ViewerProfile> | null } | null;
+    const data = entry?.data;
+    if (!data || data.id !== viewerId || typeof data.username !== 'string' || !data.username) continue;
+
+    const text = (value: unknown) => (typeof value === 'string' ? value : '');
+    return {
+      id: viewerId,
+      fbid: text(data.fbid),
+      username: data.username,
+      full_name: text(data.full_name),
+      profile_pic_url: text(data.profile_pic_url),
+      profile_pic_url_hd: text(data.profile_pic_url_hd),
+    };
+  }
+  return null;
+}
+
+/**
+ * Who this session belongs to. Without profile data the account id alone is
+ * returned, so the panel can still tell that the account changed.
+ */
+export function sessionViewer(session: InstagramSession): ViewerProfile {
+  const { viewer, viewerId } = session.config;
+  return viewer ?? { id: viewerId, fbid: '', username: '', full_name: '', profile_pic_url: '', profile_pic_url_hd: '' };
+}
+
+/** Another account is logged in now than the one loaded. A missing cookie is a sign-out, not a switch. */
+export function accountChanged(loadedViewerId: string, cookie: string): boolean {
+  const current = readLoggedInUserId(cookie);
+  return current !== null && current !== loadedViewerId;
 }

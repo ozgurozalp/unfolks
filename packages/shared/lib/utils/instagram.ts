@@ -1,4 +1,4 @@
-import type { InstagramSharedData, ScanProgress, ScanStopReason, User } from '.';
+import type { ScanProgress, ScanStopReason, User } from '.';
 import { t } from '@extension/i18n';
 import { fetchWithContext } from './network-error';
 import {
@@ -189,7 +189,11 @@ export class Instagram {
   private lastCheckpointEmit = 0;
   private lastProgress: ScanProgress | null = null;
 
-  constructor(sharedData: InstagramSession) {
+  /** @param pageIsStale The page was loaded with another account, so its inline tokens are not this one's. */
+  constructor(
+    sharedData: InstagramSession,
+    private readonly pageIsStale = false,
+  ) {
     this.sharedData = sharedData;
   }
 
@@ -453,7 +457,7 @@ export class Instagram {
 
     const scripts = document.querySelectorAll('script');
     const chunks: string[] = [];
-    for (let i = 0; i < scripts.length; i += 1) {
+    for (let i = 0; i < scripts.length && !this.pageIsStale; i += 1) {
       const text = scripts[i].textContent;
       if (text && (text.includes('DTSG') || text.includes('LSD') || text.includes('asbd'))) {
         chunks.push(text);
@@ -830,21 +834,13 @@ export class Instagram {
   }
 }
 
-export async function getSharedData(): Promise<InstagramSharedData | undefined> {
-  if (!location.href.includes('instagram.com')) return;
+/** A fresh copy of Instagram's home page, which carries the logged-in account's profile and tokens. */
+export async function fetchHomePage(): Promise<string> {
+  const response = await fetchWithContext('home', '/', { credentials: 'include' });
+  if (!response.ok) throw new Error(`Failed to load Instagram session (${response.status})`);
+  return response.text();
+}
 
-  const res = await fetchWithContext('shared_data', '/data/shared_data/');
-
-  if (res.status === 401 || res.status === 403) {
-    throw new AuthenticationError(t('authError'));
-  }
-  // A rate limit or outage is not a logout; the caller may fall back to a saved session.
-  if (!res.ok) throw new Error(`Failed to load Instagram session (${res.status})`);
-
-  const data = (await res.json()) as InstagramSharedData;
-  // Logged out: shared data still loads, but without a viewer.
-  if (!data?.config?.viewerId || !data.config.viewer) {
-    throw new AuthenticationError(t('authError'));
-  }
-  return data;
+export function notLoggedInError(): AuthenticationError {
+  return new AuthenticationError(t('authError'));
 }

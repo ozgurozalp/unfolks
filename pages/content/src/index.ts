@@ -1,4 +1,5 @@
 import {
+  accountChanged,
   AccountMismatchError,
   ActionBlockedError,
   actionBlockedError,
@@ -7,17 +8,20 @@ import {
   buildScanReport,
   createCookieSession,
   createSessionCache,
-  getSharedData,
+  extractPageViewer,
+  fetchHomePage,
+  hasPageViewer,
   hasProgress,
   Instagram,
   isSameViewer,
   markStopped,
+  notLoggedInError,
   readCheckpoint,
   readLoggedInUserId,
   readSessionCache,
   SCAN_PACING,
   SESSION_CACHE_MAX_STALE_MS,
-  toViewerProfile,
+  sessionViewer,
   scanStopMessage,
   resolveScanSpeed,
   ScanCancelledError,
@@ -43,8 +47,12 @@ const checkpointKey = (viewerId: string) => `unfolks-scan-checkpoint:${viewerId}
 
 let viewer: ViewerProfile | undefined;
 let setup: Promise<Instagram> | null = null;
+/** The account `setup` was started for. */
+let loadedUserId: string | null = null;
 let scanning = false;
 let scanAbort: AbortController | null = null;
+/** The account session the running scan uses, once it is loaded. */
+let scanInstagram: Instagram | null = null;
 let lastProgress: ScanProgress | null = null;
 let rateLimitUntil = 0;
 
@@ -102,56 +110,85 @@ async function storeSession(session: InstagramSession | null) {
   }
 }
 
-/**
- * The logged-in account's session. While the `ds_user_id` cookie still names
- * the account saved last time, the saved copy is used instead of asking
- * Instagram again, which runs into its rate limit on busy days.
- */
-async function loadSession(): Promise<InstagramSession> {
-  const userId = readLoggedInUserId(document.cookie);
-  const stored = userId ? await readStoredSession() : undefined;
-  const now = Date.now();
-
-  if (userId) {
-    const cached = readSessionCache(stored, userId, now);
-    if (cached) return cached;
-  }
-
-  try {
-    const sharedData = await getSharedData();
-    if (!sharedData) throw new Error('Instagram session data is unavailable');
-    const { viewerId, csrf_token: csrfToken, viewer: fullViewer } = sharedData.config;
-    const session: InstagramSession = {
-      config: { viewerId, csrf_token: csrfToken, viewer: toViewerProfile(fullViewer) },
-    };
-    await storeSession(session);
-    return session;
-  } catch (error) {
-    if (error instanceof AuthenticationError) {
-      await storeSession(null);
-      throw error;
-    }
-    // Rate limited or Instagram is down: an older copy of the same account still works.
-    const stale = userId ? readSessionCache(stored, userId, now, SESSION_CACHE_MAX_STALE_MS) : null;
-    if (stale) return stale;
-    // Nothing saved: the cookies are enough to scan, only the profile card stays empty.
-    const fromCookies = createCookieSession(document.cookie);
-    if (fromCookies) return fromCookies;
-    throw error;
-  }
+function readPageHtml(): string {
+  return Array.from(document.scripts, script => script.textContent ?? '')
+    .filter(hasPageViewer)
+    .join('\n');
 }
 
 /**
- * Load the session once. A failed attempt is dropped so the next request tries
- * again, instead of leaving this tab unable to scan until it is reloaded.
+ * The session of the account the `ds_user_id` cookie names. The profile comes
+ * from the page itself; a page loaded before an account switch carries the
+ * previous account, so then the saved copy or a fresh home page is used.
+ */
+async function loadSession(userId: string, pageHtml: string): Promise<InstagramSession> {
+  const toSession = (viewer: ViewerProfile): InstagramSession => ({
+    config: { viewerId: userId, csrf_token: '', viewer },
+  });
+
+  const fromPage = extractPageViewer(pageHtml, userId);
+  if (fromPage) {
+    const session = toSession(fromPage);
+    await storeSession(session);
+    return session;
+  }
+
+  const stored = await readStoredSession();
+  const now = Date.now();
+  const cached = readSessionCache(stored, userId, now);
+  if (cached) return cached;
+
+  let failure: unknown;
+  try {
+    const fresh = extractPageViewer(await fetchHomePage(), userId);
+    if (fresh) {
+      const session = toSession(fresh);
+      await storeSession(session);
+      return session;
+    }
+  } catch (error) {
+    failure = error;
+  }
+
+  // Rate limited or Instagram is down: an older copy of the same account still works.
+  const stale = readSessionCache(stored, userId, now, SESSION_CACHE_MAX_STALE_MS);
+  if (stale) return stale;
+  // Nothing saved: the cookies are enough to scan, only the profile card stays empty.
+  const fromCookies = createCookieSession(document.cookie);
+  if (fromCookies) return fromCookies;
+  throw failure ?? new Error('Instagram session data is unavailable');
+}
+
+/**
+ * Load the session once per account. A failed attempt is dropped so the next
+ * request tries again, instead of leaving this tab unable to scan until it is
+ * reloaded. Cookies are shared by all tabs, so a switch made in another tab
+ * also replaces the session here.
  */
 function ensureInstagram(): Promise<Instagram> {
+  if (setup && loadedUserId && accountChanged(loadedUserId, document.cookie)) {
+    setup = null;
+    // Requests now go out as the new account; the running scan would mix the two.
+    // A scan still waiting for its session simply gets the new one.
+    if (scanInstagram) scanAbort?.abort();
+  }
+
   if (!setup) {
+    const userId = readLoggedInUserId(document.cookie);
+    loadedUserId = userId;
     const attempt = (async () => {
-      const session = await loadSession();
-      viewer = session.config.viewer;
-      pushViewer();
-      return new Instagram(session);
+      if (!userId) {
+        await storeSession(null);
+        throw notLoggedInError();
+      }
+      const pageHtml = readPageHtml();
+      const session = await loadSession(userId, pageHtml);
+      if (loadedUserId === userId) {
+        viewer = sessionViewer(session);
+        pushViewer();
+      }
+      const pageIsStale = hasPageViewer(pageHtml) && !extractPageViewer(pageHtml, userId);
+      return new Instagram(session, pageIsStale);
     })();
     setup = attempt;
     attempt.catch(() => {
@@ -160,6 +197,30 @@ function ensureInstagram(): Promise<Instagram> {
   }
   return setup;
 }
+
+/** Tell the panel who is logged in now, loading the account first when it changed. */
+function syncViewer() {
+  const before = setup;
+  ensureInstagram()
+    .then(() => {
+      // A new session already announced its account.
+      if (setup === before) pushViewer();
+    })
+    .catch(() => {
+      // Signed out or offline: reported when a scan or unfollow is requested.
+    });
+}
+
+function checkAccount() {
+  // Hidden tabs catch up when shown, unless their scan has to stop now.
+  if (document.visibilityState === 'hidden' && !scanning) return;
+  if (loadedUserId ? accountChanged(loadedUserId, document.cookie) : readLoggedInUserId(document.cookie)) syncViewer();
+}
+
+// Instagram can switch accounts without a message to us; the cookie is what changes.
+(globalThis as { cookieStore?: EventTarget }).cookieStore?.addEventListener('change', checkAccount);
+window.addEventListener('focus', checkAccount);
+document.addEventListener('visibilitychange', checkAccount);
 
 // Being logged out is normal while browsing; it is reported when a scan or unfollow is requested.
 ensureInstagram().catch(error => {
@@ -258,6 +319,14 @@ function stopReasonOf(error: unknown): ScanStopReason {
 
 /** Keep the progress of a scan that stopped, and tell the panel it can resume. */
 async function handleScanFailure(instagram: Instagram, error: unknown) {
+  if (accountChanged(instagram.viewerId, document.cookie)) {
+    // Part of the progress may have been answered for the new account, so none of it is kept.
+    await clearCheckpoint(instagram.viewerId);
+    send({ type: TYPES.SCAN_CANCELLED, checkpoint: null });
+    syncViewer();
+    return;
+  }
+
   if (error instanceof ScanCancelledError) {
     // Cancelling is the user's call, so there is no wait: whatever was loaded stays for Resume.
     const checkpoint = instagram.checkpoint;
@@ -302,6 +371,7 @@ async function scan(request: Request) {
   let instagram: Instagram | null = null;
   try {
     instagram = await ensureInstagram();
+    scanInstagram = instagram;
     const saved = await loadCheckpoint(instagram.viewerId);
 
     // Asking Instagram again before the wait is over only gets refused, and can escalate.
@@ -325,14 +395,16 @@ async function scan(request: Request) {
       onCheckpoint: checkpoint => void saveCheckpoint(checkpoint),
       signal: scanAbort.signal,
     });
+    if (accountChanged(instagram.viewerId, document.cookie)) throw new ScanCancelledError();
     await clearCheckpoint(instagram.viewerId);
-    send({ users, viewer, incomplete, type: TYPES.SET_PEOPLE });
+    send({ users, viewer: sessionViewer(instagram.sharedData), incomplete, type: TYPES.SET_PEOPLE });
   } catch (error) {
     if (instagram) await handleScanFailure(instagram, error);
     else reportFailure(error);
   } finally {
     scanning = false;
     scanAbort = null;
+    scanInstagram = null;
     lastProgress = null;
   }
 }
@@ -341,9 +413,9 @@ async function unfollow(request: Request & { user: User }) {
   try {
     const instagram = await ensureInstagram();
     // The list may have been scanned with another account; this tab would unfollow from the current one.
-    // Without profile data the account id from the cookie still identifies this account.
-    const current = viewer ?? { id: instagram.viewerId, username: '' };
-    if (request.expectedViewer && !isSameViewer(request.expectedViewer, current)) {
+    if (request.expectedViewer && !isSameViewer(request.expectedViewer, sessionViewer(instagram.sharedData))) {
+      // The panel is behind; this makes it drop the old list and show the current account.
+      pushViewer();
       throw new AccountMismatchError();
     }
 
@@ -403,7 +475,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 
   switch (request.type) {
     case TYPES.GET_VIEWER_DATA:
-      pushViewer();
+      syncViewer();
       return;
     case TYPES.GET_SCAN_STATE:
       pushScanState();
