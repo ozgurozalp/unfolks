@@ -160,6 +160,7 @@ export function scanStopMessage(reason: ScanStopReason): string {
   if (reason === 'blocked') return t('scanBlocked');
   if (reason === 'limited') return t('scanLimitedList');
   if (reason === 'gap') return t('scanEmptyPages');
+  if (reason === 'unverified') return t('scanFollowersUnavailable');
   return t('scanFailed');
 }
 
@@ -333,9 +334,12 @@ export class Instagram {
       break;
     }
 
-    const total = this.checkpoint?.followingTotal ?? 0;
-    if ((this.checkpoint?.following.length ?? 0) === 0 && total > 0) {
-      throw new Error('Following list could not be loaded');
+    const total = this.checkpoint?.followingTotal ?? null;
+    if ((this.checkpoint?.following.length ?? 0) === 0 && total !== 0) {
+      // An empty list is only believed when the profile says 0. Otherwise
+      // (count unknown or above 0) it would show "everyone follows you back".
+      this.note(`following list came back empty (profile count ${total ?? 'unknown'})`);
+      throw new ScanStoppedError('unverified', scanStopMessage('unverified'));
     }
   }
 
@@ -385,6 +389,7 @@ export class Instagram {
     }
 
     const stillMissing = this.unresolved(missing);
+    if (stillMissing.length === 0) return finish([]);
     const walk = await this.collectFollowBackFromFollowers(stillMissing, found => report(alreadyKnown + found));
     if (walk.complete) {
       // The whole followers list was read: whoever was not in it does not follow back.
@@ -401,7 +406,15 @@ export class Instagram {
       return finish([]);
     }
 
-    return finish(this.unresolved(unresolved));
+    const unknown = this.unresolved(unresolved);
+    if (unknown.length === missing.length) {
+      // Not one account could be checked. Hiding them all would show "everyone
+      // follows you back", which is worse than saying the check failed.
+      this.note(`follow-back check failed for all ${missing.length} accounts`);
+      if (walk.limited) throw new ScanStoppedError('limited', scanStopMessage('limited'));
+      throw new ScanStoppedError('unverified', scanStopMessage('unverified'));
+    }
+    return finish(unknown);
   }
 
   /** Accounts whose follow-back status is still unknown. */
@@ -563,8 +576,9 @@ export class Instagram {
   }
 
   /**
-   * Batched friendship lookup. Returns false when `followed_by` is missing or a
-   * request fails, so the caller can walk the followers list instead.
+   * Batched friendship lookup. Returns false when a request fails or any
+   * account came back without `followed_by`; those stay unresolved, so the
+   * caller can walk the followers list instead of guessing.
    */
   private async confirmWithShowMany(users: FriendshipUser[], onDone?: (done: number) => void): Promise<boolean> {
     let done = 0;
@@ -578,10 +592,15 @@ export class Instagram {
       const notFollowBack: string[] = [];
       for (const user of chunk) {
         const id = getFriendshipUserId(user);
-        if (flags.has(id) && flags.get(id) === false) notFollowBack.push(id);
-        else followBack.push(id);
+        const flag = flags.get(id);
+        if (flag === true) followBack.push(id);
+        else if (flag === false) notFollowBack.push(id);
       }
       this.recordFollowBack(followBack, notFollowBack);
+      if (followBack.length + notFollowBack.length < chunk.length) {
+        this.note(`show_many answered ${followBack.length + notFollowBack.length}/${chunk.length}`);
+        return false;
+      }
 
       done += chunk.length;
       onDone?.(done);
@@ -604,11 +623,15 @@ export class Instagram {
     } catch (error) {
       // A rate limit or sign-out must stop the scan, not fall through to paging every follower.
       if (error instanceof AuthenticationError || error instanceof ScanStoppedError) throw error;
+      this.note(`show_many failed: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     }
 
     const flags = readShowManyFollowedBy(payload);
-    if (!flags || !showManyReportsFollowedBy(flags)) return null;
+    if (!flags || !showManyReportsFollowedBy(flags)) {
+      this.note('show_many sent no followed_by');
+      return null;
+    }
     return flags;
   }
 
@@ -619,7 +642,7 @@ export class Instagram {
   private async collectFollowBackFromFollowers(
     users: readonly FriendshipUser[],
     onConfirm?: (confirmed: number) => void,
-  ): Promise<{ complete: boolean }> {
+  ): Promise<{ complete: boolean; limited?: boolean }> {
     const aliasToCanonical = indexFollowBackAliases(users);
     const canonicalCount = new Set(aliasToCanonical.values()).size;
     const confirmed = new Set<string>();
@@ -634,9 +657,13 @@ export class Instagram {
         data = await this.requestJson<FriendshipsPage>(this.friendshipListUrl('followers', maxId), 'followers');
       } catch (error) {
         if (error instanceof AuthenticationError || error instanceof ScanStoppedError) throw error;
+        this.note(`followers page ${pages + 1} failed: ${error instanceof Error ? error.message : String(error)}`);
         return { complete: false };
       }
-      if (data.should_limit_list_of_followers === true) return { complete: false };
+      if (data.should_limit_list_of_followers === true) {
+        this.note(`followers list limited at page ${pages + 1}`);
+        return { complete: false, limited: true };
+      }
 
       const pageUsers = data.users ?? [];
       seen += pageUsers.length;
@@ -667,7 +694,10 @@ export class Instagram {
         return { complete: ended && followersWalkLooksComplete(seen, this.checkpoint?.followersTotal ?? null) };
       }
       // A gap in the followers list could make a follower look like a non-follower.
-      if (step.kind !== 'continue') return { complete: false };
+      if (step.kind !== 'continue') {
+        this.note(`followers list ${step.kind} at page ${pages}`);
+        return { complete: false };
+      }
 
       emptyRun = step.emptyRun;
       maxId = data.next_max_id as string;
@@ -764,6 +794,7 @@ export class Instagram {
         // Only a redirect to the login or challenge page means more than a failed request.
         const page = classifyNonJson(text, response.url, response.redirected);
         this.lastHttp = { status: response.status, message: page.summary };
+        this.note(`${label}: HTTP ${response.status} ${page.summary}`);
         if (page.kind === 'auth') throw new AuthenticationError(t('authError'));
         if (page.kind === 'blocked') throw new ScanStoppedError('blocked', scanStopMessage('blocked'));
         throw new Error(t('scanFailed'));
