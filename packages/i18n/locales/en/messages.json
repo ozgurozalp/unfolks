@@ -66,5 +66,9 @@
   "scanEmptyPages": {
     "description": "Shown when Instagram keeps sending empty pages",
     "message": "Instagram kept sending empty pages, so the scan stopped and kept its progress. Wait a few hours before resuming, or use the data file instead."
+  },
+  "scanFollowersUnavailable": {
+    "description": "Shown when Instagram would not say who follows the user back, so no result is shown",
+    "message": "Instagram wouldn't let us check who follows you back, so no list is shown instead of a wrong one. Your progress is saved. Try again in about 10 minutes."
   }
 }

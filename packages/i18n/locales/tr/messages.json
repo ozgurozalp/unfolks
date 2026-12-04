@@ -66,5 +66,9 @@
   "scanEmptyPages": {
     "description": "Instagram üst üste boş sayfa gönderdiğinde gösterilir",
     "message": "Instagram üst üste boş sayfalar gönderdi; tarama durdu ve ilerlemesi kaydedildi. Birkaç saat sonra devam et ya da veri dosyası yöntemini kullan."
+  },
+  "scanFollowersUnavailable": {
+    "description": "Instagram kimin geri takip ettiğini söylemediğinde gösterilir; yanlış sonuç yerine liste gösterilmez",
+    "message": "Instagram kimin seni geri takip ettiğini kontrol etmemize izin vermedi, bu yüzden yanlış bir liste yerine hiç liste gösterilmiyor. İlerlemen kaydedildi. Yaklaşık 10 dakika sonra tekrar dene."
   }
 }

@@ -12,6 +12,8 @@ export const SCAN_COOLDOWN_MS: Record<ScanStopReason, number> = {
   blocked: 3 * 60 * 60 * 1000,
   gap: 3 * 60 * 60 * 1000,
   limited: 3 * 60 * 60 * 1000,
+  // Instagram would not say who follows back; a few minutes is usually enough.
+  unverified: 10 * 60 * 1000,
   auth: 0,
   // A short wait so repeated Resume clicks do not hammer a failing endpoint.
   error: 2 * 60 * 1000,

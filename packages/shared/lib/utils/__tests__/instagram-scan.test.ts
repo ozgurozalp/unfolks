@@ -239,13 +239,127 @@ describe('Instagram scan safety', () => {
     ]);
 
     vi.useFakeTimers();
-    const scan = new Instagram(sharedData).getPeople({ pacing: NO_DELAY });
+    const scan = new Instagram(sharedData).getPeople({ pacing: NO_DELAY }).catch(error => error);
     await vi.runAllTimersAsync();
-    const result = await scan;
+    const error = await scan;
     vi.useRealTimers();
 
-    // Neither account could be checked, so neither is offered for unfollowing.
+    // Neither account could be checked: that is a failed scan, not "everyone follows you back".
+    expect(error).toBeInstanceOf(ScanStoppedError);
+    expect((error as ScanStoppedError).reason).toBe('unverified');
+  });
+
+  const htmlPage = () => new Response('<html><title>Instagram</title></html>');
+
+  it('stops instead of reporting nobody when show_many sends a page and followers fail', async () => {
+    // What Instagram does today: no profile counts, show_many answers with the web page.
+    installFetch([
+      url => (url.pathname.endsWith('/info/') ? new Response('', { status: 429 }) : undefined),
+      followingOf(['1', '2', '3']),
+      url => (url.pathname.endsWith('/show_many/') ? htmlPage() : undefined),
+      url => (url.pathname.endsWith('/followers/') ? htmlPage() : undefined),
+    ]);
+
+    const instagram = new Instagram(sharedData);
+    const error = await instagram.getPeople({ pacing: NO_DELAY }).catch(caught => caught);
+
+    expect(error).toBeInstanceOf(ScanStoppedError);
+    expect((error as ScanStoppedError).reason).toBe('unverified');
+    expect(instagram.checkpoint?.following).toHaveLength(3);
+    expect(instagram.log.some(line => line.includes('follow-back check failed for all 3'))).toBe(true);
+  });
+
+  it('still finds non-followers through the followers list when show_many sends a page', async () => {
+    installFetch([
+      url => (url.pathname.endsWith('/info/') ? new Response('', { status: 429 }) : undefined),
+      followingOf(['1', '2', '3']),
+      url => (url.pathname.endsWith('/show_many/') ? htmlPage() : undefined),
+      url => (url.pathname.endsWith('/followers/') ? json({ users: [user('2')], next_max_id: null }) : undefined),
+    ]);
+
+    const result = await new Instagram(sharedData).getPeople({ pacing: NO_DELAY });
+
+    expect(result.users.map(found => found.id).sort()).toEqual(['1', '3']);
+    expect(result.incomplete).toBe(false);
+  });
+
+  it('stops with "limited" when Instagram limits the followers list before anything is checked', async () => {
+    installFetch([
+      url => (url.pathname.endsWith('/info/') ? json({ user: { following_count: 2, follower_count: 5 } }) : undefined),
+      followingOf(['1', '2']),
+      url =>
+        url.pathname.endsWith('/followers/')
+          ? json({ users: [], should_limit_list_of_followers: true, next_max_id: null })
+          : undefined,
+      url => (url.pathname.endsWith('/show_many/') ? htmlPage() : undefined),
+    ]);
+
+    const error = await new Instagram(sharedData).getPeople({ pacing: NO_DELAY }).catch(caught => caught);
+
+    expect(error).toBeInstanceOf(ScanStoppedError);
+    expect((error as ScanStoppedError).reason).toBe('limited');
+  });
+
+  it('stops when the following list comes back empty and the profile count is unknown', async () => {
+    const calls = installFetch([
+      url => (url.pathname.endsWith('/info/') ? new Response('', { status: 429 }) : undefined),
+      followingOf([]),
+    ]);
+
+    const error = await new Instagram(sharedData).getPeople({ pacing: NO_DELAY }).catch(caught => caught);
+
+    expect(error).toBeInstanceOf(ScanStoppedError);
+    expect((error as ScanStoppedError).reason).toBe('unverified');
+    expect(calls.some(call => call.includes('/followers/'))).toBe(false);
+  });
+
+  it('accepts an empty following list when the profile says 0', async () => {
+    installFetch([
+      url => (url.pathname.endsWith('/info/') ? json({ user: { following_count: 0, follower_count: 3 } }) : undefined),
+      followingOf([]),
+    ]);
+
+    const result = await new Instagram(sharedData).getPeople({ pacing: NO_DELAY });
+
     expect(result.users).toEqual([]);
+    expect(result.incomplete).toBe(false);
+  });
+
+  it('does not count an account show_many left out as a follower', async () => {
+    installFetch([
+      url =>
+        url.pathname.endsWith('/info/') ? json({ user: { following_count: 2, follower_count: 5000 } }) : undefined,
+      followingOf(['1', '2']),
+      // Only '1' is answered; '2' must be checked another way, not assumed to follow back.
+      url =>
+        url.pathname.endsWith('/show_many/')
+          ? json({ friendship_statuses: { '1': { followed_by: true } }, status: 'ok' })
+          : undefined,
+      url => (url.pathname.endsWith('/followers/') ? json({ users: [user('1')], next_max_id: null }) : undefined),
+    ]);
+
+    const result = await new Instagram(sharedData).getPeople({ pacing: NO_DELAY });
+
+    // The followers walk saw 1 of 5000 followers, so '2' stays unknown and is reported as incomplete.
+    expect(result.users).toEqual([]);
+    expect(result.incomplete).toBe(true);
+  });
+
+  it('keeps the confirmed non-followers when only some accounts could be checked', async () => {
+    installFetch([
+      url =>
+        url.pathname.endsWith('/info/') ? json({ user: { following_count: 3, follower_count: 5000 } }) : undefined,
+      followingOf(['1', '2', '3']),
+      url =>
+        url.pathname.endsWith('/show_many/')
+          ? json({ friendship_statuses: { '1': { followed_by: false }, '2': { followed_by: true } }, status: 'ok' })
+          : undefined,
+      url => (url.pathname.endsWith('/followers/') ? htmlPage() : undefined),
+    ]);
+
+    const result = await new Instagram(sharedData).getPeople({ pacing: NO_DELAY });
+
+    expect(result.users.map(found => found.id)).toEqual(['1']);
     expect(result.incomplete).toBe(true);
   });
 

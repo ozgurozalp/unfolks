@@ -32,7 +32,7 @@ export interface ScanProgress {
 }
 
 /** Why a scan stopped before it finished. The progress so far is kept for Resume. */
-export type ScanStopReason = 'rate' | 'blocked' | 'gap' | 'limited' | 'auth' | 'error';
+export type ScanStopReason = 'rate' | 'blocked' | 'gap' | 'limited' | 'unverified' | 'auth' | 'error';
 
 /** What the panel needs to offer "Resume" for a scan that stopped partway. */
 export interface CheckpointSummary {
